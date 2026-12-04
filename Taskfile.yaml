@@ -3,7 +3,7 @@ version: '3'
 # Variables
 vars:
   mockgen_version: "latest"
-  golangci_lint_version: "v1.54.2"
+  golangci_lint_version: "v1.64.8"
   goimports_version: "latest"
   gofumpt_version: "latest"
 

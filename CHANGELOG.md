@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.1.0
+
+### Added
+
+- **Batching:** `NewBatch[T](name, size, maxWait)` builds a `Stage[T, []T]` that publishes a batch when it is full, when `maxWait` has passed since its first value, or when the input closes. If the run is cancelled, pending values go to `DeadLetter`.
+- **`FromSlice`** turns a slice into an input channel, and **`Sink`** turns a function into a final stage.
+- **`RateLimit(perSecond, burst)`** caps the actions a stage starts per second across all its workers; retries count.
+- **`Ordered()`** publishes a stage's results in input order while its workers run concurrently, within a bounded window.
+- **`OnResult` can be given more than once:** every hook is called, and a panic in one doesn't stop the others.
+- **Metrics modules:** `github.com/tbal999/pipelines/pipelinesprom` (Prometheus) and `github.com/tbal999/pipelines/pipelinesotel` (OpenTelemetry) export per-stage counters and a duration histogram. They are separate modules, so the core keeps no dependencies.
+- **Hardening:** a fuzz test over random graphs, a soak test, and a goroutine-leak check on the test suite, all run in CI.
+
 ## v1.0.0
 
 A redesign around typed stages. The guarantees from v0.1.0 (panic recovery, retries, dead letters, per-run reports, no blocked producers) carry over; the API is new.

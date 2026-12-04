@@ -30,6 +30,19 @@
 // one path through the graph, they can arrive in a different order than they
 // were sent.
 //
+// # Batching, sources and sinks
+//
+// NewBatch builds a Stage[T, []T] that groups values into batches by size
+// and by time, for databases and APIs that take many values at once.
+// FromSlice turns a slice into an input channel, and Sink turns a function
+// into a stage that ends a pipeline.
+//
+// # Flow control
+//
+// RateLimit caps how many actions a stage starts per second across all its
+// workers. Ordered makes a stage publish results in the order it received
+// its input, while its workers still run concurrently.
+//
 // # Failures
 //
 // Every value a stage receives ends up succeeded, failed or dropped:
@@ -39,7 +52,8 @@
 //   - DeadLetter receives every failed or dropped value, with the reason, so
 //     nothing leaves the pipeline silently.
 //   - OnResult reports each processed value's outcome and duration, for
-//     metrics and tracing.
+//     metrics and tracing. The pipelinesprom and pipelinesotel modules use it
+//     to export Prometheus and OpenTelemetry metrics.
 //   - A panic in ErrorHandler, DeadLetter or OnResult is recovered and counted.
 //
 // # Sharing values

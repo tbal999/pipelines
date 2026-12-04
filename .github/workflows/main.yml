@@ -42,3 +42,76 @@ jobs:
       - uses: golangci/golangci-lint-action@v6
         with:
           version: v1.64.8
+
+  modules:
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [pipelinesprom, pipelinesotel]
+        go-version: ['1.22.x', 'stable']
+    runs-on: ubuntu-latest
+    name: ${{ matrix.module }} (Go ${{ matrix.go-version }})
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go-version }}
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -race ./...
+
+  modules-lint:
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [pipelinesprom, pipelinesotel]
+    runs-on: ubuntu-latest
+    name: Lint ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+
+      - uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.64.8
+          working-directory: ${{ matrix.module }}
+
+  fuzz:
+    runs-on: ubuntu-latest
+    name: Fuzz
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Fuzz the graph for a minute
+        run: go test -run '^$' -fuzz FuzzGraph -fuzztime 60s .
+
+  soak:
+    runs-on: ubuntu-latest
+    name: Soak
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Soak for two minutes with the race detector
+        run: go test -race -run TestSoak -v -timeout 10m .
+        env:
+          PIPELINES_SOAK: 2m

@@ -3,7 +3,7 @@ version: '3'
 # Variables
 vars:
   mockgen_version: "latest"
-  golangci_lint_version: "v1.54.2"
+  golangci_lint_version: "v1.64.8"
   goimports_version: "latest"
   gofumpt_version: "latest"
 
@@ -61,11 +61,6 @@ tasks:
     cmds:
       - go get -u ./...
 
-  lint:
-    desc: "Run linter"
-    cmds:
-      - golangci-lint run
-
   tag:
     desc: "Tag the current Git branch"
     cmds:
@@ -80,13 +75,7 @@ tasks:
     desc: "Run Go tests with coverage"
     cmds:
       - mkdir -p cov
-      - go test $(go list ./... | grep -v /testing/) -race -failfast -cover -coverprofile=./cov/coverage.out ./... -v
-      - |
-        test_exit_code=$?
-        if [ $test_exit_code -ne 0 ]; then
-          echo "Tests failed."
-          exit 1
-        fi
+      - go test -race -failfast -cover -coverprofile=./cov/coverage.out -v ./...
       - cat ./cov/coverage.out | grep -v "/mocks" > ./cov/coverage.redacted.out
       - go tool cover -func ./cov/coverage.redacted.out
       - echo "Current test coverage at $(go tool cover -func ./cov/coverage.redacted.out | tail -n 1 | awk '{print $3}' | cut -d '.' -f 1) %"

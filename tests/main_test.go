@@ -6,21 +6,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tbal999/pipelines/tests/readers"
-	"github.com/tbal999/pipelines/tests/workers"
 	pipelines "github.com/tbal999/pipelines"
 	"github.com/tbal999/pipelines/mocks"
+	"github.com/tbal999/pipelines/tests/readers"
+	"github.com/tbal999/pipelines/tests/workers"
 
 	"go.uber.org/mock/gomock"
 )
 
 func TestRun(t *testing.T) {
 	t.Run("full pipeline with 5 second context timeout", func(t *testing.T) {
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			time.Sleep(5 * time.Second)
-			cancel()
-		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 
 		mappingWorkerPool, err := pipelines.NewPool(ctx,
 			pipelines.Name("logger workerpool 1"),
@@ -33,7 +30,7 @@ func TestRun(t *testing.T) {
 			}),
 		)
 		if err != nil {
-			log.Fatal(err)
+			t.Fatal(err)
 		}
 
 		mappingWorkerPool2, err := pipelines.NewPool(ctx,
@@ -47,7 +44,7 @@ func TestRun(t *testing.T) {
 			}),
 		)
 		if err != nil {
-			log.Fatal(err)
+			t.Fatal(err)
 		}
 
 		mappingWorkerPool3, err := pipelines.NewPool(ctx,
@@ -62,7 +59,7 @@ func TestRun(t *testing.T) {
 			}),
 		)
 		if err != nil {
-			log.Fatal(err)
+			t.Fatal(err)
 		}
 
 		// a tree of worker pools that form a pipeline
@@ -91,16 +88,19 @@ func TestRun(t *testing.T) {
 		inputBytes := readers.SendEvents(ctx, 20)
 
 		workerPipeline.Start(inputBytes)
+
+		for _, pool := range []*pipelines.Pool{mappingWorkerPool, mappingWorkerPool2, mappingWorkerPool3} {
+			if pool.TotalSuccess() != 20 {
+				t.Errorf("pool %q: success=%d, want 20", pool.Name(), pool.TotalSuccess())
+			}
+		}
 	})
 
 	t.Run("pipeline with mock worker to assert worker behaviour", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			time.Sleep(5 * time.Second)
-			cancel()
-		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 
 		mockWorker := mocks.NewMockWorker(ctrl)
 
@@ -116,7 +116,7 @@ func TestRun(t *testing.T) {
 			}),
 		)
 		if err != nil {
-			log.Fatal(err)
+			t.Fatal(err)
 		}
 
 		// a tree of worker pools that form a pipeline
@@ -135,5 +135,9 @@ func TestRun(t *testing.T) {
 		inputBytes := readers.SendEvents(ctx, 20)
 
 		workerPipeline.Start(inputBytes)
+
+		if mockworkerPool.TotalSuccess() != 20 {
+			t.Errorf("success=%d, want 20", mockworkerPool.TotalSuccess())
+		}
 	})
 }

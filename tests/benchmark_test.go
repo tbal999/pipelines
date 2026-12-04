@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
+	pipelines "github.com/tbal999/pipelines"
 	"github.com/tbal999/pipelines/tests/readers"
 	"github.com/tbal999/pipelines/tests/workers"
-	pipelines "github.com/tbal999/pipelines"
 )
 
 func BenchmarkPipeline(b *testing.B) {
@@ -32,10 +32,7 @@ func BenchmarkPipeline(b *testing.B) {
 	}
 
 	for n := 0; n < b.N; n++ {
-		iterCtx, iterCancel := context.WithCancel(context.Background())
-		defer iterCancel()
-
-		inputData := readers.SendEvents(iterCtx, 500000)
+		inputData := readers.SendEvents(ctx, 500000)
 		pipeline.Start(inputData)
 	}
 }

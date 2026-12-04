@@ -3,167 +3,137 @@ package pipelines
 import (
 	"errors"
 	"fmt"
-	"strings"
 )
 
-// PoolOption functional options within Pool
-type PoolOption func(opt *internalOptions) error
+// Option configures a stage. See NewStage.
+type Option func(*settings) error
 
-type internalOptions struct {
-	// the worker that is used in the pool
-	worker Worker
-	// the config bytes used by the worker
-	configBytes []byte
-	// how many workers do we want in the workerpool?
-	workers int
-	// the name of the workerpool
-	name string
-	// the error handler - what we want to do against errors within this worker pool?
-	errorHandler func(err error)
-	// called with every message the pool fails or drops
-	deadLetter func(msg []byte, err error)
-	// called after every message the pool processes
-	onResult func(Result)
+type settings struct {
+	workers      int
+	buffer       int
+	retries      int
+	backoff      Backoff
+	errorHandler func(error)
+	onResult     func(Result)
 
-	// extra attempts after a failed Action, and the wait before each
-	retries int
-	backoff Backoff
-
-	end bool
-
-	buffer int
+	// Typed hooks are stored untyped and checked against the stage's types
+	// in NewStage, because an Option can't carry the stage's type parameters.
+	deadLetter any // func(In, error)
+	copier     any // func(Out) Out
 }
 
-// Name of the Pool
-func Name(name string) PoolOption {
-	return func(opt *internalOptions) error {
-		if strings.TrimSpace(name) == "" {
-			return errors.New("must contain a name")
+// Workers sets how many goroutines the stage runs. Defaults to 1.
+func Workers(n int) Option {
+	return func(s *settings) error {
+		if n < 1 {
+			return fmt.Errorf("Workers must be at least 1, got %d", n)
 		}
 
-		opt.name = name
+		s.workers = n
 		return nil
 	}
 }
 
-// WorkerCount is how many workers are created. Defaults to 1.
-func WorkerCount(workers int) PoolOption {
-	return func(opt *internalOptions) error {
-		if workers < 1 {
-			return fmt.Errorf("worker count must be at least 1, got %d", workers)
+// Buffer sets the capacity of the stage's input queue, which its parents
+// publish to. Defaults to 0 (unbuffered). It has no effect on the stage Run
+// is called on, which reads the caller's channel.
+func Buffer(n int) Option {
+	return func(s *settings) error {
+		if n < 0 {
+			return fmt.Errorf("Buffer must not be negative, got %d", n)
 		}
 
-		opt.workers = workers
+		s.buffer = n
 		return nil
 	}
 }
 
-// BufferSize is the size of the egress channels buffer
-func BufferSize(buffer int) PoolOption {
-	return func(opt *internalOptions) error {
-		if buffer < 0 {
-			return fmt.Errorf("buffer size must not be negative, got %d", buffer)
+// Retry makes the stage try a failed Action up to retries more times, waiting
+// backoff(n) before retry n. A nil backoff retries immediately. Errors marked
+// with Permanent, and panics, are not retried, and cancelling the run stops
+// the wait.
+//
+// A []byte input is copied for each attempt. For other types, an Action that
+// is retried must not modify its input.
+func Retry(retries int, backoff Backoff) Option {
+	return func(s *settings) error {
+		if retries < 0 {
+			return fmt.Errorf("Retry must not be negative, got %d", retries)
 		}
 
-		opt.buffer = buffer
+		s.retries = retries
+		s.backoff = backoff
 		return nil
 	}
 }
 
-// Final makes the pool discard its results instead of publishing them,
-// even if it has children in the PoolTree. A pool with no children
-// discards its results anyway, so Final is optional on leaf pools.
-func Final() PoolOption {
-	return func(opt *internalOptions) error {
-		opt.end = true
-		return nil
-	}
-}
-
-// WorkerConfigBytes is whatever the config is needed for the worker to work
-func WorkerConfigBytes(workerConfig []byte) PoolOption {
-	return func(opt *internalOptions) error {
-		opt.configBytes = workerConfig
-		return nil
-	}
-}
-
-// WithWorker sets the worker that is cloned for each goroutine in the pool. Required.
-func WithWorker(worker Worker) PoolOption {
-	return func(opt *internalOptions) error {
-		if worker == nil {
-			return errors.New("must contain a worker")
+// ErrorHandler is called with every error in the stage: a worker failing to
+// start, close or process a value (once, after the last attempt), and a panic
+// in a DeadLetter or OnResult handler. Defaults to discarding errors.
+//
+// Handlers run on the stage's worker goroutines, so they must be safe for
+// concurrent use and should be quick. A panic in the handler is recovered and
+// counted in Stats.Panics.
+func ErrorHandler(handler func(error)) Option {
+	return func(s *settings) error {
+		if handler == nil {
+			return errors.New("ErrorHandler must not be nil")
 		}
 
-		opt.worker = worker
-
+		s.errorHandler = handler
 		return nil
 	}
 }
 
-// ErrorHandler is called with every error in the pool: a worker failing to
-// initialise or close, and a message failing (once, after its last attempt).
-// Defaults to discarding errors. It is called from worker goroutines, so it
-// must be safe for concurrent use.
-func ErrorHandler(errorHandler func(err error)) PoolOption {
-	return func(opt *internalOptions) error {
-		if errorHandler == nil {
-			return errors.New("must contain an errorHandler")
+// OnResult is called after every value the stage processes, successfully or
+// not, with how long it took. Use it for metrics and tracing. It runs on the
+// stage's worker goroutines; a panic in it is recovered and reported.
+func OnResult(hook func(Result)) Option {
+	return func(s *settings) error {
+		if hook == nil {
+			return errors.New("OnResult must not be nil")
 		}
 
-		opt.errorHandler = errorHandler
-
+		s.onResult = hook
 		return nil
 	}
 }
 
-// DeadLetter is called with every message the pool does not process
-// successfully, as it was received, and the reason:
+// DeadLetter is called with every value the stage does not process
+// successfully, with the reason:
 //
 //   - ErrAction: Action failed on its last attempt (ErrPanic too if it panicked)
-//   - ErrCancelled: the context was cancelled before the message was processed
-//   - ErrInit: no worker in the pool was running to process it
+//   - ErrCancelled: the run was cancelled before the value was processed
+//   - ErrInit: no worker in the stage was running to process it
 //
-// With a dead-letter handler, no message leaves the pipeline silently. It is
-// called from worker goroutines, so it must be safe for concurrent use, and
-// it holds up the worker that calls it, so slow work should be handed off.
-func DeadLetter(handler func(msg []byte, err error)) PoolOption {
-	return func(opt *internalOptions) error {
+// With a dead-letter handler, no value leaves the pipeline silently. A []byte
+// value arrives as it was received; other values arrive as the worker left
+// them. The handler's In must be the stage's input type, or NewStage returns
+// an error. It runs on the stage's worker goroutines, so slow work should be
+// handed off; a panic in it is recovered and reported.
+func DeadLetter[In any](handler func(in In, err error)) Option {
+	return func(s *settings) error {
 		if handler == nil {
-			return errors.New("must contain a dead-letter handler")
+			return errors.New("DeadLetter must not be nil")
 		}
 
-		opt.deadLetter = handler
+		s.deadLetter = handler
 		return nil
 	}
 }
 
-// Retry makes the pool try a failed Action up to retries more times, waiting
-// backoff(n) before retry n. A nil backoff retries immediately. Errors wrapped
-// with Permanent, and panics, are not retried. Each attempt gets its own copy
-// of the message, so a worker may modify its input.
-func Retry(retries int, backoff Backoff) PoolOption {
-	return func(opt *internalOptions) error {
-		if retries < 0 {
-			return fmt.Errorf("retries must not be negative, got %d", retries)
+// CopyWith sets how the stage copies a result when it publishes to more than
+// one child: every child but the last gets copy(result). Without it, children
+// share the value, so they must not modify it. A []byte result is copied
+// automatically. The function's T must be the stage's output type, or
+// NewStage returns an error.
+func CopyWith[T any](copy func(T) T) Option {
+	return func(s *settings) error {
+		if copy == nil {
+			return errors.New("CopyWith must not be nil")
 		}
 
-		opt.retries = retries
-		opt.backoff = backoff
-		return nil
-	}
-}
-
-// OnResult is called after every message the pool processes, successfully or
-// not, with how long it took. Use it to feed metrics or tracing. It is called
-// from worker goroutines, so it must be safe for concurrent use.
-func OnResult(hook func(Result)) PoolOption {
-	return func(opt *internalOptions) error {
-		if hook == nil {
-			return errors.New("must contain a result hook")
-		}
-
-		opt.onResult = hook
+		s.copier = copy
 		return nil
 	}
 }

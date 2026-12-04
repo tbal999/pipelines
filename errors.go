@@ -1,25 +1,21 @@
 package pipelines
 
-import (
-	"errors"
-	"fmt"
-)
+import "errors"
 
-// ErrPkg generic package error.
-var ErrPkg = errors.New("workerpool")
+// ErrInit wraps a failure to create a worker: the factory returned an error
+// or panicked.
+var ErrInit = errors.New("pipelines: worker init error")
 
-// ErrInit error: a worker failed to clone or initialise.
-var ErrInit = fmt.Errorf("%w: worker init error", ErrPkg)
+// ErrClose wraps a failure to close a worker.
+var ErrClose = errors.New("pipelines: worker close error")
 
-// ErrClose error: a worker failed to close.
-var ErrClose = fmt.Errorf("%w: worker close error", ErrPkg)
+// ErrAction wraps a message whose Action failed on its last attempt.
+var ErrAction = errors.New("pipelines: worker action error")
 
-// ErrAction error: a worker failed to process a message.
-var ErrAction = fmt.Errorf("%w: worker action error", ErrPkg)
+// ErrPanic wraps a recovered panic. It appears alongside ErrInit, ErrAction
+// or ErrClose, depending on where the worker panicked, or on its own for a
+// panic in a DeadLetter or OnResult handler.
+var ErrPanic = errors.New("pipelines: panic")
 
-// ErrPanic error: a worker panicked. It is wrapped alongside ErrInit,
-// ErrAction or ErrClose, depending on where the panic happened.
-var ErrPanic = fmt.Errorf("%w: worker panic", ErrPkg)
-
-// ErrCancelled error: a message was dropped because the context was cancelled.
-var ErrCancelled = fmt.Errorf("%w: cancelled", ErrPkg)
+// ErrCancelled wraps messages dropped because the run's context was cancelled.
+var ErrCancelled = errors.New("pipelines: cancelled")

@@ -2,7 +2,6 @@ version: '3'
 
 # Variables
 vars:
-  mockgen_version: "latest"
   golangci_lint_version: "v1.64.8"
   goimports_version: "latest"
   gofumpt_version: "latest"
@@ -12,10 +11,6 @@ tasks:
   install:
     desc: "Install necessary tools"
     cmds:
-      - | 
-        if ! command -v mockgen &>/dev/null; then
-          go install go.uber.org/mock/mockgen@{{.mockgen_version}}
-        fi
       - |
         if ! command -v golangci-lint &>/dev/null; then
           go install github.com/golangci/golangci-lint/cmd/golangci-lint@{{.golangci_lint_version}}
@@ -51,11 +46,6 @@ tasks:
         fi
       - golangci-lint run --fix
 
-  generate:
-    desc: "Run Go generate"
-    cmds:
-      - go generate -v ./...
-
   update:
     desc: "Update Go dependencies"
     cmds:
@@ -76,9 +66,7 @@ tasks:
     cmds:
       - mkdir -p cov
       - go test -race -failfast -cover -coverprofile=./cov/coverage.out -v ./...
-      - cat ./cov/coverage.out | grep -v "/mocks" > ./cov/coverage.redacted.out
-      - go tool cover -func ./cov/coverage.redacted.out
-      - echo "Current test coverage at $(go tool cover -func ./cov/coverage.redacted.out | tail -n 1 | awk '{print $3}' | cut -d '.' -f 1) %"
+      - go tool cover -func ./cov/coverage.out | tail -n 1
       - exit 0
 
   benchmark:

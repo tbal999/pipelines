@@ -12,6 +12,14 @@ Custom Workers: Implement custom logic in workers for specialized processing nee
 Error Handling: Configure error handlers for each worker pool to manage and log errors effectively.
 ```
 
+## Behaviour
+
+- `NewPool` requires `WithWorker`. `WorkerCount` defaults to 1 and `ErrorHandler` defaults to discarding errors.
+- A pool sends each result to every child. Each child gets its own copy, so a worker may modify its input.
+- Shutdown follows the input: a tree finishes once its input channel is closed. Cancelling the context makes pools discard what is left, but the source must still close its channel.
+- If every worker in a pool fails `Initialise`, the pool reports `ErrInit`, discards its input (counted as failed) and closes its outputs, so the rest of the tree still finishes.
+- A pool may appear only once in a `PoolTree`; `Start` panics otherwise.
+
 ## Example
 
 Please go to tests/cmd for example of package in use.

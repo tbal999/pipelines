@@ -1,9 +1,9 @@
 package workers
 
 import (
-	"log"
-    "gopkg.in/yaml.v2"
 	pipelines "github.com/tbal999/pipelines"
+	"gopkg.in/yaml.v2"
+	"log"
 )
 
 type Logger struct {

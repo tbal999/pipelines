@@ -1,4 +1,4 @@
-package pkg
+package pipelines
 
 //go:generate mockgen --build_flags=--mod=mod -destination=./mocks/worker.go -package=mocks github.com/tbal999/pipelines Worker
 

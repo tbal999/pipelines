@@ -1,6 +1,7 @@
-package pkg
+package pipelines
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,7 +11,10 @@ import (
 )
 
 type Pool struct {
-	mu      *sync.Mutex
+	// mu guards Channels.
+	mu *sync.Mutex
+	// runMu serialises runs of the same pool: a pool runs once at a time.
+	runMu   *sync.Mutex
 	options *internalOptions
 	success *uint64
 	fail    *uint64
@@ -20,6 +24,7 @@ type Pool struct {
 	Channels []chan []byte
 }
 
+// GetOutputChannels returns the pool's egress channels, one per child in the PoolTree.
 func (p *Pool) GetOutputChannels() []chan []byte {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -59,9 +64,13 @@ func Name(name string) PoolOption {
 	}
 }
 
-// WorkerCount is how many workers are created
+// WorkerCount is how many workers are created. Defaults to 1.
 func WorkerCount(workers int) PoolOption {
 	return func(opt *internalOptions) error {
+		if workers < 1 {
+			return fmt.Errorf("worker count must be at least 1, got %d", workers)
+		}
+
 		opt.workers = workers
 		return nil
 	}
@@ -70,13 +79,18 @@ func WorkerCount(workers int) PoolOption {
 // BufferSize is the size of the egress channels buffer
 func BufferSize(buffer int) PoolOption {
 	return func(opt *internalOptions) error {
+		if buffer < 0 {
+			return fmt.Errorf("buffer size must not be negative, got %d", buffer)
+		}
+
 		opt.buffer = buffer
 		return nil
 	}
 }
 
-// NoOutput forces the workerpool to drain it's output channels automatically
-// i.e it doesn't have an egress
+// Final makes the pool discard its results instead of publishing them,
+// even if it has children in the PoolTree. A pool with no children
+// discards its results anyway, so Final is optional on leaf pools.
 func Final() PoolOption {
 	return func(opt *internalOptions) error {
 		opt.end = true
@@ -92,7 +106,7 @@ func WorkerConfigBytes(workerConfig []byte) PoolOption {
 	}
 }
 
-// WithWorker is how many workers are created
+// WithWorker sets the worker that is cloned for each goroutine in the pool. Required.
 func WithWorker(worker Worker) PoolOption {
 	return func(opt *internalOptions) error {
 		if worker == nil {
@@ -105,7 +119,7 @@ func WithWorker(worker Worker) PoolOption {
 	}
 }
 
-// WorkerCount is how many workers are created
+// ErrorHandler is called with every error in the pool. Defaults to discarding errors.
 func ErrorHandler(errorHandler func(err error)) PoolOption {
 	return func(opt *internalOptions) error {
 		if errorHandler == nil {
@@ -118,7 +132,13 @@ func ErrorHandler(errorHandler func(err error)) PoolOption {
 	}
 }
 
+// NewPool builds a Pool. WithWorker is required; WorkerCount defaults to 1
+// and ErrorHandler defaults to discarding errors.
 func NewPool(ctx context.Context, opts ...PoolOption) (*Pool, error) {
+	if ctx == nil {
+		return nil, errors.New("must contain a context")
+	}
+
 	p := Pool{}
 
 	var success, fail, total uint64
@@ -128,14 +148,21 @@ func NewPool(ctx context.Context, opts ...PoolOption) (*Pool, error) {
 	p.total = &total
 	p.ctx = ctx
 	p.mu = &sync.Mutex{}
+	p.runMu = &sync.Mutex{}
 
-	p.options = &internalOptions{}
+	p.options = &internalOptions{
+		workers:      1,
+		errorHandler: func(error) {},
+	}
 
 	for _, opt := range opts {
-		err := opt(p.options)
-		if err != nil {
-			return &p, err
+		if err := opt(p.options); err != nil {
+			return nil, err
 		}
+	}
+
+	if p.options.worker == nil {
+		return nil, errors.New("must contain a worker: use WithWorker")
 	}
 
 	return &p, nil
@@ -172,9 +199,17 @@ func (p *Pool) Unlock() {
 	p.mu.Unlock()
 }
 
+// Start runs the pool's workers over inputChan until it is closed, then
+// closes the pool's output channels. It always reads inputChan until it is
+// closed, even if every worker failed to initialise, so a producer feeding
+// this pool can never be left blocked.
 func (p *Pool) Start(inputChan <-chan []byte) {
-	p.Lock()
-	defer p.Unlock()
+	p.run(inputChan, p.GetOutputChannels())
+}
+
+func (p *Pool) run(inputChan <-chan []byte, channels []chan []byte) {
+	p.runMu.Lock()
+	defer p.runMu.Unlock()
 
 	wg := &sync.WaitGroup{}
 
@@ -183,18 +218,25 @@ func (p *Pool) Start(inputChan <-chan []byte) {
 
 		go func() {
 			defer wg.Done()
-			p.startWorker(inputChan)
+			p.startWorker(inputChan, channels)
 		}()
 	}
 
 	wg.Wait()
 
-	for index := range p.Channels {
-		close(p.Channels[index])
+	for index := range channels {
+		close(channels[index])
+	}
+
+	// Workers that are still healthy only return once inputChan is closed,
+	// so this only has work to do when every worker failed to initialise.
+	for range inputChan {
+		atomic.AddUint64(p.fail, 1)
+		atomic.AddUint64(p.total, 1)
 	}
 }
 
-func (p *Pool) startWorker(inputChan <-chan []byte) {
+func (p *Pool) startWorker(inputChan <-chan []byte, channels []chan []byte) {
 	clonedWorker := p.options.worker.Clone()
 
 	if err := clonedWorker.Initialise(p.options.configBytes); err != nil {
@@ -225,13 +267,26 @@ func (p *Pool) startWorker(inputChan <-chan []byte) {
 			atomic.AddUint64(p.fail, 1)
 		} else {
 			if !p.options.end && send {
-				for _, ch := range p.Channels {
-					ch <- result
-				}
+				p.publish(result, channels)
 			}
 			atomic.AddUint64(p.success, 1)
 		}
 
 		atomic.AddUint64(p.total, 1)
+	}
+}
+
+// publish sends result to every child. Each child except the last gets its
+// own copy, so a worker that modifies its input cannot affect a sibling branch.
+// A child pool always reads its input until it is closed (see Start), so
+// these sends cannot block forever.
+func (p *Pool) publish(result []byte, channels []chan []byte) {
+	for i, ch := range channels {
+		msg := result
+		if i < len(channels)-1 {
+			msg = bytes.Clone(result)
+		}
+
+		ch <- msg
 	}
 }

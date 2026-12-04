@@ -7,9 +7,9 @@ import (
 	"os"
 	"time"
 
+	pipelines "github.com/tbal999/pipelines"
 	"github.com/tbal999/pipelines/tests/readers"
 	"github.com/tbal999/pipelines/tests/workers"
-	pipelines "github.com/tbal999/pipelines"
 	"gopkg.in/yaml.v2"
 )
 
@@ -68,7 +68,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	for i := 1 ; i <= 20; i++ {
+	for i := 1; i <= 20; i++ {
 		time.Sleep(1 * time.Second)
 		readerChannel := readers.SendEvents(ctx, i)
 

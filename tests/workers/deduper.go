@@ -1,13 +1,16 @@
 package workers
 
 import (
-	"log"
 	"crypto/md5"
+	"encoding/hex"
+	"errors"
+	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
-	"encoding/hex"
-	"gopkg.in/yaml.v2"
+
 	pipelines "github.com/tbal999/pipelines"
+	"gopkg.in/yaml.v2"
 )
 
 type Deduper struct {
@@ -21,7 +24,11 @@ func (w *Deduper) Clone() pipelines.Worker {
 }
 
 func (w *Deduper) Initialise(configBytes []byte) error {
-	return yaml.Unmarshal(configBytes, &w)
+	if err := yaml.Unmarshal(configBytes, &w); err != nil {
+		return err
+	}
+
+	return os.MkdirAll(w.SourceFolder, 0o755)
 }
 
 func (w *Deduper) Close() error {
@@ -32,20 +39,22 @@ func (w *Deduper) Close() error {
 func (w *Deduper) Action(input []byte) ([]byte, bool, error) {
 	hash := md5.Sum(input)
 
-	hashString := hex.EncodeToString(hash[:])
+	fileName := filepath.Join(w.SourceFolder, hex.EncodeToString(hash[:]))
 
-	fileName := filepath.Join(w.SourceFolder, hashString)
-
-	if fileExists(fileName) {
+	// O_EXCL makes check-and-create one step, so two workers can't both
+	// treat the same event as new.
+	file, err := os.OpenFile(fileName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, fs.ErrExist) {
 		return nil, false, nil
 	}
+	if err != nil {
+		return nil, false, err
+	}
 
-	err := os.WriteFile(filepath.Join(w.SourceFolder, hashString), input, 0644)
+	_, err = file.Write(input)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
 
 	return input, true, err
-}
-
-func fileExists(filename string) bool {
-	_, err := os.Stat(filename)
-	return !os.IsNotExist(err)
 }

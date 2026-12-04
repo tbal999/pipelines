@@ -54,8 +54,29 @@ report, err := decode.Run(ctx, input) // returns once input is closed and every 
 | `DeadLetter(f)` | none | Every failed or dropped value, with the reason. `f` takes the stage's input type. |
 | `OnResult(f)` | none | Each processed value's outcome, attempts and duration. |
 | `CopyWith(f)` | none | Copy a result for each extra child on fan-out. `f` takes the stage's output type. |
+| `RateLimit(perSecond, burst)` | none | Cap actions started per second across all workers; retries count. |
+| `Ordered()` | off | Publish results in input order, while workers still run concurrently. |
 
-`DeadLetter` and `CopyWith` are checked against the stage's types when the stage is built: a mismatch is an error from `NewStage`.
+`DeadLetter` and `CopyWith` are checked against the stage's types when the stage is built: a mismatch is an error from `NewStage`. `OnResult` can be given more than once; every hook is called.
+
+## Batching, sources and sinks
+
+```go
+batches, err := pipelines.NewBatch[Order]("batch", 500, time.Second) // Stage[Order, []Order]
+insert, err := pipelines.NewStage("insert", pipelines.Sink(func(ctx context.Context, orders []Order) error {
+	return db.InsertOrders(ctx, orders)
+}), pipelines.Retry(3, backoff))
+
+pipelines.Connect(enrich, batches)
+pipelines.Connect(batches, insert)
+```
+
+A batch is published when it reaches the size, when `maxWait` has passed since its first value, or when the input closes, so nothing waits forever in a half-full batch. If the run is cancelled, values in unpublished batches go to `DeadLetter`. `FromSlice(values)` turns a slice into an input channel, and `Sink(fn)` turns a function into a final stage.
+
+## Flow control
+
+- **`RateLimit(perSecond, burst)`** caps the actions a stage starts, shared across its workers: for an external API with a quota. Retries take a token too.
+- **`Ordered()`** publishes results in the order the stage received its input, even with `Workers(16)`. Failed and filtered values are skipped in place. A slow value holds back the results after it, within a bounded window, rather than letting them pile up.
 
 ## Guarantees
 
@@ -90,9 +111,41 @@ The source owns shutdown: **close the input channel** and the graph drains and r
 
 For live metrics, use `OnResult`; `Stage.Stats()` gives running totals across runs.
 
+## Observability
+
+Two separate modules export metrics, so the core keeps no dependencies:
+
+```go
+import "github.com/tbal999/pipelines/pipelinesprom"
+
+metrics := pipelinesprom.New(pipelinesprom.Namespace("myapp"))
+decode, _ := pipelines.NewStage("decode", factory, metrics.Observe()) // latency histogram
+_ = metrics.Watch(decode, enrich)                                     // counters from Stats
+prometheus.MustRegister(metrics)
+```
+
+```go
+import "github.com/tbal999/pipelines/pipelinesotel"
+
+metrics, err := pipelinesotel.New(otel.Meter("myapp"))
+decode, _ := pipelines.NewStage("decode", factory, metrics.Observe())
+_ = metrics.Watch(decode, enrich)
+defer metrics.Close()
+```
+
+Both export, per stage, received, succeeded, failed, dropped, retry and panic counters, and a duration histogram split by outcome.
+
 ## Performance
 
 About 1.1 µs per value through a three-stage graph with two workers per stage (`go test -bench .`), roughly 900,000 values a second on a 12-thread desktop. The package allocates nothing per value, except a copy of a `[]byte` input when `Retry` or `DeadLetter` is set and one copy per extra child on fan-out.
+
+## How it's tested
+
+Beyond unit tests for every option and failure path:
+
+- **A fuzz test** (`FuzzGraph`) builds random graphs (fan-out, fan-in, ordered stages, retries, failures, panics and filters at random points), runs values through, and checks every stage against a model of how many values it should see. CI fuzzes it on every change.
+- **A soak test** (`PIPELINES_SOAK=2m go test -run TestSoak`) runs a graph using every feature hundreds of times, cancelling some runs part-way, and checks after each that every value is accounted for and that goroutines and memory return to where they started.
+- **A leak check** fails the suite if any goroutine is still inside the package after the tests finish.
 
 ## Stability
 

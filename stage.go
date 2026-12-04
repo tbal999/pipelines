@@ -30,6 +30,10 @@ type Stage[In, Out any] struct {
 	stats    counters
 	runMu    sync.Mutex
 
+	// loop replaces the worker loop for stages that aren't built from
+	// workers, such as batch stages.
+	loop func(ctx context.Context, input <-chan In, outputs []chan<- Out, rs *runState)
+
 	deadLetterFn func(In, error)
 	copyIn       func(In) In   // nil unless In is []byte
 	copyOut      func(Out) Out // nil means children share results
@@ -210,6 +214,11 @@ func (s *Stage[In, Out]) process(ctx context.Context, input <-chan In) (Stats, e
 		outputs[i] = child.queue()
 	}
 
+	var seq *resequencer[Out]
+	if s.settings.ordered {
+		seq = newResequencer(max(16, 4*s.settings.workers), func(out Out) { s.publish(out, outputs) })
+	}
+
 	wg := &sync.WaitGroup{}
 
 	for i := 0; i < s.settings.workers; i++ {
@@ -217,7 +226,12 @@ func (s *Stage[In, Out]) process(ctx context.Context, input <-chan In) (Stats, e
 
 		go func() {
 			defer wg.Done()
-			s.runWorker(ctx, input, outputs, rs)
+
+			if s.loop != nil {
+				s.loop(ctx, input, outputs, rs)
+			} else {
+				s.runWorker(ctx, input, outputs, rs, seq)
+			}
 		}()
 	}
 
@@ -251,7 +265,10 @@ func (s *Stage[In, Out]) process(ctx context.Context, input <-chan In) (Stats, e
 	return s.Stats().sub(before), errors.Join(errs...)
 }
 
-func (s *Stage[In, Out]) runWorker(ctx context.Context, input <-chan In, outputs []chan<- Out, rs *runState) {
+// runWorker processes values until input is closed. In an Ordered stage, seq
+// numbers the values and every one of them, whatever its fate, is handed
+// back to seq.done so the values after it can be published.
+func (s *Stage[In, Out]) runWorker(ctx context.Context, input <-chan In, outputs []chan<- Out, rs *runState, seq *resequencer[Out]) {
 	worker, err := s.newWorker()
 	if err != nil {
 		rs.addInitErr(err)
@@ -267,27 +284,50 @@ func (s *Stage[In, Out]) runWorker(ctx context.Context, input <-chan In, outputs
 		}
 	}()
 
+	var zero Out
+
 	done := ctx.Done()
 
-	for in := range input {
+	for {
+		in, n, ok := receive(input, seq)
+		if !ok {
+			return
+		}
+
 		s.stats.received.Add(1)
 
 		if cancelled(done) {
 			cancelErr := fmt.Errorf("%w: stage %q: %w", ErrCancelled, s.name, context.Cause(ctx))
 
-			s.drop(in, cancelErr)
-			rs.cancelled.Add(1)
-
-			for in := range input {
-				s.stats.received.Add(1)
+			for ok {
 				s.drop(in, cancelErr)
 				rs.cancelled.Add(1)
+
+				if seq != nil {
+					seq.done(n, zero, false)
+				}
+
+				if in, n, ok = receive(input, seq); ok {
+					s.stats.received.Add(1)
+				}
 			}
 
 			return
 		}
 
-		if panicked := s.handle(ctx, worker, in, outputs); !panicked {
+		out, publish, panicked, dropped := s.handle(ctx, worker, in)
+
+		if dropped {
+			rs.cancelled.Add(1)
+		}
+
+		if seq != nil {
+			seq.done(n, out, publish)
+		} else if publish {
+			s.publish(out, outputs)
+		}
+
+		if !panicked {
 			continue
 		}
 
@@ -301,6 +341,16 @@ func (s *Stage[In, Out]) runWorker(ctx context.Context, input <-chan In, outputs
 			return
 		}
 	}
+}
+
+// receive takes the next value from input, numbered by seq in an Ordered stage.
+func receive[In, Out any](input <-chan In, seq *resequencer[Out]) (In, uint64, bool) {
+	if seq != nil {
+		return receiveOrdered(seq, input)
+	}
+
+	in, ok := <-input
+	return in, 0, ok
 }
 
 // cancelled reports whether done is closed. It is cheaper than ctx.Err,
@@ -359,12 +409,21 @@ func (s *Stage[In, Out]) safely(fn func() error) (panicked bool, err error) {
 	return false, fn()
 }
 
-// handle runs one value through the worker, with retries, and publishes or
-// dead-letters the outcome. It reports whether the worker panicked.
-func (s *Stage[In, Out]) handle(ctx context.Context, worker Worker[In, Out], in In, outputs []chan<- Out) (panicked bool) {
+// handle runs one value through the worker, with retries, and counts and
+// dead-letters the outcome. It returns the result and whether to publish it,
+// whether the worker panicked, and whether the value was dropped because the
+// run was cancelled while it waited for the rate limit.
+func (s *Stage[In, Out]) handle(ctx context.Context, worker Worker[In, Out], in In) (out Out, publish, panicked, dropped bool) {
 	var start time.Time
-	if s.settings.onResult != nil {
+	if len(s.settings.onResult) > 0 {
 		start = time.Now()
+	}
+
+	if limiter := s.settings.limiter; limiter != nil {
+		if err := limiter.wait(ctx); err != nil {
+			s.drop(in, fmt.Errorf("%w: stage %q: %w", ErrCancelled, s.name, err))
+			return out, false, false, true
+		}
 	}
 
 	// The worker owns its input and may modify it, so keep a []byte original
@@ -372,8 +431,6 @@ func (s *Stage[In, Out]) handle(ctx context.Context, worker Worker[In, Out], in 
 	keepOriginal := s.copyIn != nil && (s.settings.retries > 0 || s.deadLetterFn != nil)
 
 	var (
-		out      Out
-		publish  bool
 		err      error
 		attempts int
 	)
@@ -401,48 +458,47 @@ func (s *Stage[In, Out]) handle(ctx context.Context, worker Worker[In, Out], in 
 
 	if err != nil {
 		err = fmt.Errorf("%w: stage %q: %w", ErrAction, s.name, err)
+		publish = false
 		s.stats.failed.Add(1)
 		s.reportError(err)
 		s.deadLetter(in, err)
 	} else {
-		if publish {
-			s.publish(out, outputs)
-		}
 		s.stats.succeeded.Add(1)
 	}
 
-	if s.settings.onResult != nil {
+	if len(s.settings.onResult) > 0 {
 		s.observe(Result{Stage: s.name, Duration: time.Since(start), Attempts: attempts, Err: err})
 	}
 
-	return panicked
+	return out, publish, panicked, false
 }
 
-// wait sleeps for the backoff before the given retry. It returns false if the
-// run was cancelled first, in which case the value is not retried.
+// wait sleeps for the backoff before the given retry, then for the rate
+// limit. It returns false if the run was cancelled first, in which case the
+// value is not retried.
 func (s *Stage[In, Out]) wait(ctx context.Context, retry int) bool {
 	if ctx.Err() != nil {
 		return false
 	}
 
-	if s.settings.backoff == nil {
-		return true
+	if s.settings.backoff != nil {
+		if delay := s.settings.backoff(retry); delay > 0 {
+			timer := time.NewTimer(delay)
+			defer timer.Stop()
+
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				return false
+			}
+		}
 	}
 
-	delay := s.settings.backoff(retry)
-	if delay <= 0 {
-		return true
+	if limiter := s.settings.limiter; limiter != nil {
+		return limiter.wait(ctx) == nil
 	}
 
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
+	return true
 }
 
 // publish sends out to every child. With a copy function, every child but
@@ -486,8 +542,14 @@ func (s *Stage[In, Out]) deadLetter(in In, err error) {
 }
 
 func (s *Stage[In, Out]) observe(result Result) {
+	for _, hook := range s.settings.onResult {
+		s.callHook(hook, result)
+	}
+}
+
+func (s *Stage[In, Out]) callHook(hook func(Result), result Result) {
 	defer s.recoverHook("OnResult")
-	s.settings.onResult(result)
+	hook(result)
 }
 
 // recoverHook recovers a panic in a handler, counts it and reports it to the

@@ -14,7 +14,9 @@ type settings struct {
 	retries      int
 	backoff      Backoff
 	errorHandler func(error)
-	onResult     func(Result)
+	onResult     []func(Result)
+	limiter      *limiter
+	ordered      bool
 
 	// Typed hooks are stored untyped and checked against the stage's types
 	// in NewStage, because an Option can't carry the stage's type parameters.
@@ -86,15 +88,48 @@ func ErrorHandler(handler func(error)) Option {
 }
 
 // OnResult is called after every value the stage processes, successfully or
-// not, with how long it took. Use it for metrics and tracing. It runs on the
-// stage's worker goroutines; a panic in it is recovered and reported.
+// not, with how long it took. Use it for metrics and tracing. It can be given
+// more than once: every hook is called, in order. Hooks run on the stage's
+// worker goroutines; a panic in one is recovered and reported.
 func OnResult(hook func(Result)) Option {
 	return func(s *settings) error {
 		if hook == nil {
 			return errors.New("OnResult must not be nil")
 		}
 
-		s.onResult = hook
+		s.onResult = append(s.onResult, hook)
+		return nil
+	}
+}
+
+// RateLimit makes the stage start at most perSecond actions a second across
+// all its workers, allowing bursts of up to burst. Every attempt counts,
+// retries included. A value waiting for its turn when the run is cancelled is
+// dropped with ErrCancelled.
+func RateLimit(perSecond float64, burst int) Option {
+	return func(s *settings) error {
+		if perSecond <= 0 {
+			return fmt.Errorf("RateLimit must be positive, got %v", perSecond)
+		}
+
+		if burst < 1 {
+			return fmt.Errorf("RateLimit burst must be at least 1, got %d", burst)
+		}
+
+		s.limiter = newLimiter(perSecond, burst)
+		return nil
+	}
+}
+
+// Ordered makes the stage publish its results in the order it received its
+// input, even with several workers. Values that fail or are filtered out are
+// skipped. A worker can run ahead of the oldest unfinished value by a bounded
+// window, so one slow value holds results back rather than letting them pile
+// up without limit. Ordering applies within the stage: a stage with several
+// parents receives their values interleaved.
+func Ordered() Option {
+	return func(s *settings) error {
+		s.ordered = true
 		return nil
 	}
 }

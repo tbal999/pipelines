@@ -1,37 +1,51 @@
 on:
   push:
-    branches: 'main'
+    branches: [main]
   pull_request:
-    branches: 'main'
+    branches: [main]
 
 name: test/lint
 jobs:
-  testing:
+  test:
     strategy:
+      fail-fast: false
       matrix:
-        go-version: [1.22.x]
-        os: [ubuntu-latest]
-    runs-on: ${{ matrix.os }}
-    name: Build and Test
+        go-version: ['1.22.x', 'stable']
+    runs-on: ubuntu-latest
+    name: Test (Go ${{ matrix.go-version }})
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
 
-      - name: Install Go
-        uses: actions/setup-go@v3
+      - uses: actions/setup-go@v5
         with:
           go-version: ${{ matrix.go-version }}
 
-      - name: Install Taskfile
+      - name: Generate mocks
         run: |
-          sh -c "$(curl --location https://taskfile.dev/install.sh)" -- -d -b /usr/local/bin
+          go install go.uber.org/mock/mockgen@v0.5.0
+          go generate ./...
 
-      - name: Task Install
-        run: task install
+      - name: Vet
+        run: go vet ./...
 
       - name: Test
-        run: |
-          task generate
-          task test
+        run: go test -race -cover ./...
 
-      - name: Lint
-        run: task lint
+  lint:
+    runs-on: ubuntu-latest
+    name: Lint
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22.x'
+
+      - name: Generate mocks
+        run: |
+          go install go.uber.org/mock/mockgen@v0.5.0
+          go generate ./...
+
+      - uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.64.8

@@ -81,7 +81,14 @@ func main() {
 			},
 		}
 
-		workerPipeline.Start(readerChannel)
+		report, err := workerPipeline.Run(readerChannel)
+		if err != nil {
+			log.Println(err)
+		}
+
+		if stats, ok := report.Pool("logger"); ok {
+			log.Printf("batch %d: %d new events logged", i, stats.Succeeded)
+		}
 	}
 }
 

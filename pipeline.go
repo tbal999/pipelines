@@ -1,6 +1,7 @@
 package pipelines
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 )
@@ -8,18 +9,38 @@ import (
 // PoolTree structure is a tree of workerpools
 // that feed downwards to form a pipeline.
 //
-// Each pool sends its results to every child. A *Pool may appear only once
-// in a tree: Start panics if one appears twice.
+// Each pool sends its results to every child. Every node needs a
+// WorkerPool, and a *Pool may appear only once in a tree.
 type PoolTree struct {
 	WorkerPool *Pool
 	PublishTo  []PoolTree
 }
 
-func (workerPools *PoolTree) initialise() {
-	if workerPools.WorkerPool == nil {
-		return
+// validate checks the tree's shape and returns its pools in pre-order.
+func (workerPools *PoolTree) validate(pools []*Pool, seen map[*Pool]bool) ([]*Pool, error) {
+	pool := workerPools.WorkerPool
+	if pool == nil {
+		return nil, errors.New("pipelines: every PoolTree node needs a WorkerPool")
 	}
 
+	if seen[pool] {
+		return nil, fmt.Errorf("pipelines: pool %q appears more than once in the PoolTree", pool.Name())
+	}
+
+	seen[pool] = true
+	pools = append(pools, pool)
+
+	for index := range workerPools.PublishTo {
+		var err error
+		if pools, err = workerPools.PublishTo[index].validate(pools, seen); err != nil {
+			return nil, err
+		}
+	}
+
+	return pools, nil
+}
+
+func (workerPools *PoolTree) initialise() {
 	workerPools.WorkerPool.Lock()
 	defer workerPools.WorkerPool.Unlock()
 
@@ -40,54 +61,69 @@ func (workerPools *PoolTree) initialise() {
 	}
 }
 
-// checkUnique panics if a pool appears more than once in the tree: two nodes
-// sharing a pool would share, and close twice, the same output channels.
-func (workerPools *PoolTree) checkUnique(seen map[*Pool]bool) {
-	if pool := workerPools.WorkerPool; pool != nil {
-		if seen[pool] {
-			panic(fmt.Sprintf("pipelines: pool %q appears more than once in the PoolTree", pool.Name()))
-		}
-
-		seen[pool] = true
-	}
-
-	for index := range workerPools.PublishTo {
-		workerPools.PublishTo[index].checkUnique(seen)
-	}
-}
-
-// Start runs every pool in the tree and returns once they have all finished.
-// The tree shuts down when inputChan is closed. Cancelling the pools' context
-// makes them discard what is left, but they still wait for inputChan to be
-// closed, so the source must close it too.
+// Start runs the tree and discards the outcome. See Run. It panics if the
+// tree is invalid: a node without a WorkerPool, or a pool used twice.
 func (workerPools *PoolTree) Start(inputChan <-chan []byte) {
-	workerPools.checkUnique(map[*Pool]bool{})
-	workerPools.initialise()
-	workerPools.start(inputChan)
+	if _, err := workerPools.validate(nil, map[*Pool]bool{}); err != nil {
+		panic(err.Error())
+	}
+
+	_, _ = workerPools.Run(inputChan)
 }
 
-func (workerPools *PoolTree) start(inputChan <-chan []byte) {
+// Run runs every pool in the tree and returns once they have all finished,
+// with each pool's stats for this run and the pools' errors joined (see
+// Pool.Run).
+//
+// The tree shuts down when inputChan is closed. Cancelling the pools' context
+// makes them drop what is left, but they still read inputChan until it is
+// closed, so the source must close it too.
+//
+// If the tree is invalid, Run returns an error at once without reading
+// inputChan.
+func (workerPools *PoolTree) Run(inputChan <-chan []byte) (Report, error) {
+	pools, err := workerPools.validate(nil, map[*Pool]bool{})
+	if err != nil {
+		return Report{}, err
+	}
+
+	index := make(map[*Pool]int, len(pools))
+	for i, pool := range pools {
+		index[pool] = i
+	}
+
+	stats := make([]Stats, len(pools))
+	errs := make([]error, len(pools))
+
+	workerPools.initialise()
+	workerPools.start(inputChan, index, stats, errs)
+
+	return Report{Pools: stats}, errors.Join(errs...)
+}
+
+func (workerPools *PoolTree) start(inputChan <-chan []byte, index map[*Pool]int, stats []Stats, errs []error) {
+	pool := workerPools.WorkerPool
+	channels := pool.GetOutputChannels()
+
 	wg := &sync.WaitGroup{}
 
-	if workerPools.WorkerPool != nil {
-		channels := workerPools.WorkerPool.GetOutputChannels()
+	wg.Add(1)
 
+	go func() {
+		defer wg.Done()
+
+		i := index[pool]
+		stats[i], errs[i] = pool.run(inputChan, channels)
+	}()
+
+	for i := range workerPools.PublishTo {
 		wg.Add(1)
 
-		go func() {
+		go func(i int) {
 			defer wg.Done()
-			workerPools.WorkerPool.run(inputChan, channels)
-		}()
-
-		for index := range workerPools.PublishTo {
-			wg.Add(1)
-
-			go func(i int) {
-				defer wg.Done()
-				workerPools.PublishTo[i].start(channels[i])
-			}(index)
-		}
-
-		wg.Wait()
+			workerPools.PublishTo[i].start(channels[i], index, stats, errs)
+		}(i)
 	}
+
+	wg.Wait()
 }

@@ -183,8 +183,8 @@ func TestInitFailureInChildDoesNotDeadlock(t *testing.T) {
 	if parent.TotalSuccess() != 50 {
 		t.Errorf("parent success=%d, want 50", parent.TotalSuccess())
 	}
-	if child.TotalFail() != 50 || child.Total() != 50 {
-		t.Errorf("child fail=%d total=%d, want every dropped event counted as failed", child.TotalFail(), child.Total())
+	if stats := child.Stats(); stats.Dropped != 50 || stats.Received != 50 {
+		t.Errorf("child dropped=%d received=%d, want every event received and dropped", stats.Dropped, stats.Received)
 	}
 }
 
@@ -295,8 +295,8 @@ func TestCancelledContextStillReturns(t *testing.T) {
 
 	finishes(t, func() { tree.Start(source(100)) })
 
-	if parent.Total() != 0 {
-		t.Errorf("parent processed %d events after cancellation, want 0", parent.Total())
+	if stats := parent.Stats(); stats.Succeeded+stats.Failed != 0 || stats.Dropped != 100 {
+		t.Errorf("parent after cancellation: %+v, want all 100 events dropped", stats)
 	}
 }
 
